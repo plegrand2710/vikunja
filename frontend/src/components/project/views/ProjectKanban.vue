@@ -70,6 +70,15 @@
 									>
 										{{ bucket.limit > 0 ? `${bucket.count}/${bucket.limit}` : bucket.count }}
 									</span>
+									<button
+										v-if="!collapsedBuckets[bucket.id]"
+										class="bucket-search-toggle"
+										:class="{'is-active': bucketSearchVisible[bucket.id]}"
+										:title="bucketSearchVisible[bucket.id] ? 'Fermer la recherche' : 'Rechercher'"
+										@click.stop="toggleBucketSearch(bucket.id)"
+									>
+										<Icon icon="magnifying-glass" />
+									</button>
 									<Dropdown
 										v-if="canWrite && !collapsedBuckets[bucket.id]"
 										class="is-right options"
@@ -146,6 +155,19 @@
 									</Dropdown>
 								</div>
 
+								<div
+									v-if="bucketSearchVisible[bucket.id]"
+									class="bucket-search"
+								>
+									<input
+										v-model="bucketSearchTerms[bucket.id]"
+										class="input"
+										type="search"
+										placeholder="Filtrer…"
+										@click.stop
+									>
+								</div>
+
 								<draggable
 									v-bind="DRAG_OPTIONS"
 									:handle="taskDragHandle"
@@ -213,6 +235,7 @@
 
 									<template #item="{element: task}">
 										<div
+											v-show="taskMatchesSearch(task, bucket.id)"
 											class="task-item"
 											:data-task-id="task.id"
 										>
@@ -390,6 +413,24 @@ const newTaskInputFocused = ref(false)
 
 const showSetLimitInput = ref(false)
 const collapsedBuckets = ref<CollapsedBuckets>({})
+
+const bucketSearchVisible = ref<Record<IBucket['id'], boolean>>({})
+const bucketSearchTerms = ref<Record<IBucket['id'], string>>({})
+
+function toggleBucketSearch(bucketId: IBucket['id']) {
+	bucketSearchVisible.value[bucketId] = !bucketSearchVisible.value[bucketId]
+	if (!bucketSearchVisible.value[bucketId]) {
+		bucketSearchTerms.value[bucketId] = ''
+	}
+}
+
+function taskMatchesSearch(task: ITask, bucketId: IBucket['id']): boolean {
+	const term = bucketSearchTerms.value[bucketId]
+	if (!term) return true
+	const lower = term.toLowerCase()
+	return task.title.toLowerCase().includes(lower)
+}
+
 
 // We're using this to show the loading animation only at the task when updating it
 const taskUpdating = ref<{ [id: ITask['id']]: boolean }>({})
@@ -1088,6 +1129,41 @@ $filter-container-height: '1rem - #{$switch-view-height}';
 
 	:deep(.dropdown-trigger) {
 		padding: .5rem;
+	}
+
+	.bucket-search-toggle {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: .25rem .4rem;
+		border-radius: 4px;
+		border: 1px solid transparent;
+		background: transparent;
+		cursor: pointer;
+		color: var(--grey-500);
+		transition: background 0.15s, color 0.15s;
+		flex-shrink: 0;
+
+		&:hover {
+			background: var(--grey-200);
+			color: var(--grey-800);
+		}
+
+		&.is-active {
+			background: var(--primary-light, #e8f0ff);
+			color: var(--primary);
+			border-color: var(--primary-light, #c5d8ff);
+		}
+	}
+
+	.bucket-search {
+		padding: .35rem .5rem;
+		background-color: var(--grey-100);
+
+		.input {
+			block-size: 2rem;
+			font-size: .875rem;
+		}
 	}
 
 	.bucket-footer {

@@ -15,7 +15,7 @@ import { defineStore } from 'pinia'
 // TYPES
 // ─────────────────────────────────────────────
 
-export type EventSource = 'local' | 'vikunja' | 'google' | 'apple' | 'fridgeflow' | 'partner'
+export type EventSource = 'local' | 'vikunja' | 'google' | 'apple' | 'fridgeflow'
 
 export type { ICalendarSubscription as CalendarSubscription } from '@/modelTypes/ICalendarSubscription'
 import type { ICalendarSubscription } from '@/modelTypes/ICalendarSubscription'
@@ -64,7 +64,6 @@ export const SOURCE_COLORS: Record<EventSource, string> = {
 	google:     '#ea4335',    // rouge Google
 	apple:      '#555555',    // gris foncé
 	fridgeflow: '#f59e0b',    // orange
-	partner:    '#10b981',    // vert
 }
 
 export const SOURCE_LABELS: Record<EventSource, string> = {
@@ -73,7 +72,6 @@ export const SOURCE_LABELS: Record<EventSource, string> = {
 	google:     'Google Calendar',
 	apple:      'Apple Calendar',
 	fridgeflow: 'Repas FridgeFlow',
-	partner:    'Programme conjoint',
 }
 
 // Heures d'affichage des repas dans le calendrier (configurable)
@@ -128,6 +126,8 @@ export const useCalendarStore = defineStore('calendar', () => {
 		loadFromStorage<CalendarEvent[]>(STORAGE_KEYS.events, []) ?? [],
 	)
 
+	const VALID_SOURCES = new Set<string>(['local', 'vikunja', 'google', 'apple', 'fridgeflow'])
+
 	/** Configuration des sources */
 	const sources = ref<CalendarSource[]>(
 		loadFromStorage(STORAGE_KEYS.sources, [
@@ -136,8 +136,7 @@ export const useCalendarStore = defineStore('calendar', () => {
 			{ id: 'google',     name: SOURCE_LABELS.google,     color: SOURCE_COLORS.google,     enabled: true },
 			{ id: 'apple',      name: SOURCE_LABELS.apple,      color: SOURCE_COLORS.apple,      enabled: true },
 			{ id: 'fridgeflow', name: SOURCE_LABELS.fridgeflow, color: SOURCE_COLORS.fridgeflow, enabled: true },
-			{ id: 'partner',    name: SOURCE_LABELS.partner,    color: SOURCE_COLORS.partner,    enabled: true },
-		] as CalendarSource[]),
+		] as CalendarSource[]).filter(s => VALID_SOURCES.has(s.id)),
 	)
 
 	/** Configuration CalDAV (Radicale) — jamais persistée pour la sécurité */

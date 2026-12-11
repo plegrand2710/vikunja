@@ -1,14 +1,17 @@
 /**
  * Store Pinia central — FridgeFlow / Meal Planner
  *
- * CONCEPTS VUE UTILISÉS ICI :
- * - ref()      → variable réactive (quand elle change, les composants se re-rendent)
- * - computed() → valeur calculée automatiquement depuis d'autres refs
- * - defineStore() → crée un store Pinia accessible partout dans l'app
+ * Les données (recettes, inventaire, planning, contraintes) sont stockées
+ * côté serveur et partagées entre tous les utilisateurs du foyer.
+ *
+ * - Au chargement : fetch depuis l'API backend
+ * - À chaque modification : sauvegarde immédiate en localStorage (cache local)
+ *   + PUT vers l'API avec un debounce de 1 seconde
  */
 import { generateUUID } from '@/utils/uuid'
 import { ref, computed } from 'vue'
 import { defineStore } from 'pinia'
+import FridgeflowService from '@/services/fridgeflow'
 
 // ─────────────────────────────────────────────
 // TYPES — le modèle de données complet
@@ -145,61 +148,48 @@ export const DIET_LABELS: Record<DietType, string> = {
 // HELPERS
 // ─────────────────────────────────────────────
 
-/** Génère un UUID simple */
 function generateId(): string {
 	return generateUUID()
 }
 
-/** Retourne la date du lundi de la semaine courante au format ISO */
 function getCurrentWeekStart(): string {
 	const now = new Date()
 	const day = now.getDay()
-	// getDay() retourne 0=dimanche, 1=lundi...
 	const diff = day === 0 ? -6 : 1 - day
 	const monday = new Date(now)
 	monday.setDate(now.getDate() + diff)
 	return monday.toISOString().split('T')[0]
 }
 
-/** Crée un DayPlan vide */
 function emptyDayPlan(): DayPlan {
 	return { breakfast: null, lunch: null, dinner: null }
 }
 
-/** Crée les contraintes par défaut pour tous les jours */
 function defaultDayConstraints(): Record<string, DayConstraint> {
-	const constraints: Record<string, DayConstraint> = {}
+	const result: Record<string, DayConstraint> = {}
 	for (const day of DAYS) {
-		constraints[day] = {
-			diet: 'all',
-			maxCal: null,
-			mustUseIngredient: null,
-		}
+		result[day] = { diet: 'all', maxCal: null, mustUseIngredient: null }
 	}
-	return constraints
+	return result
 }
 
-/** Crée un WeekPlan vide pour la semaine courante */
-function emptyWeekPlan(): WeekPlan {
+function emptyWeekPlan(weekStart?: string): WeekPlan {
 	const days: Record<string, DayPlan> = {}
 	for (const day of DAYS) {
 		days[day] = emptyDayPlan()
 	}
-	return {
-		weekStart: getCurrentWeekStart(),
-		days,
-	}
+	return { weekStart: weekStart ?? getCurrentWeekStart(), days }
 }
 
 // ─────────────────────────────────────────────
-// PERSISTANCE — localStorage
-// (sera remplacé par l'API Vikunja en production)
+// PERSISTANCE — localStorage (cache local)
 // ─────────────────────────────────────────────
 
 const STORAGE_KEYS = {
-	recipes: 'fridgeflow_recipes',
-	inventory: 'fridgeflow_inventory',
-	weekPlan: 'fridgeflow_weekplan',
+	recipes:     'fridgeflow_recipes',
+	inventory:   'fridgeflow_inventory',
+	weekPlan:    'fridgeflow_weekplan',
+	weekPlans:   'fridgeflow_weekplans',
 	constraints: 'fridgeflow_constraints',
 } as const
 
@@ -216,7 +206,7 @@ function saveToStorage(key: string, value: unknown): void {
 	try {
 		localStorage.setItem(key, JSON.stringify(value))
 	} catch (e) {
-		console.error('Erreur sauvegarde localStorage:', e)
+		console.error('[mealplanner] Erreur localStorage:', e)
 	}
 }
 
@@ -227,8 +217,6 @@ function saveToStorage(key: string, value: unknown): void {
 export const useMealPlannerStore = defineStore('mealPlanner', () => {
 
 	// ── STATE ──────────────────────────────────
-	// ref() = variable réactive : quand elle change, tous les composants
-	// qui l'utilisent se re-rendent automatiquement
 
 	const recipes = ref<Recipe[]>(
 		loadFromStorage(STORAGE_KEYS.recipes, []),
@@ -238,54 +226,139 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		loadFromStorage(STORAGE_KEYS.inventory, []),
 	)
 
-	const weekPlan = ref<WeekPlan>(
-		loadFromStorage(STORAGE_KEYS.weekPlan, emptyWeekPlan()),
-	)
+	/** Toutes les semaines connues, indexées par weekStart */
+	const allWeekPlansInit = loadFromStorage<Record<string, WeekPlan>>(STORAGE_KEYS.weekPlans, {})
+	const allWeekPlans = ref<Record<string, WeekPlan>>(allWeekPlansInit)
+
+	/** Semaine actuellement affichée */
+	const _initWs = getCurrentWeekStart()
+	const weekPlan = ref<WeekPlan>(allWeekPlansInit[_initWs] ?? emptyWeekPlan(_initWs))
 
 	const constraints = ref<Constraints>(
 		loadFromStorage(STORAGE_KEYS.constraints, {
-			global: {
-				maxCalPerMeal: 700,
-				maxCalPerDay: 2000,
-			},
+			global: { maxCalPerMeal: 700, maxCalPerDay: 2000 },
 			days: defaultDayConstraints(),
 			profiles: [],
 		}),
 	)
 
-	// Section active dans la navigation
+	// UI state (non persisté)
 	const activeSection = ref<'planning' | 'constraints' | 'inventory' | 'shopping' | 'recipes'>('planning')
-
-	// Repas sélectionné pour le panneau de détail
 	const selectedRecipeId = ref<string | null>(null)
-
-	// Cellule active dans la grille (pour le panneau de sélection)
 	const activeCellSlot = ref<{ day: string; slot: MealSlot } | null>(null)
-
-	// État de chargement global (appels Claude)
 	const isLoading = ref(false)
 	const loadingMessage = ref('')
 
-	// ── GETTERS ────────────────────────────────
-	// computed() = valeur calculée automatiquement
-	// Elle se recalcule UNIQUEMENT quand ses dépendances changent
+	/** true une fois les premières données chargées depuis l'API */
+	const isDataLoaded = ref(false)
 
-	/** Recette sélectionnée */
+	/** Timestamp du dernier fetch réussi depuis l'API */
+	const lastFetchAt = ref(0)
+
+	// ── DEBOUNCED API SAVES ─────────────────────
+
+	const service = new FridgeflowService()
+	const saveTimers: Record<string, ReturnType<typeof setTimeout>> = {}
+
+	function syncWeekPlanToMap(): void {
+		allWeekPlans.value[weekPlan.value.weekStart] = { ...weekPlan.value, days: { ...weekPlan.value.days } }
+	}
+
+	type SaveType = 'recipes' | 'inventory' | 'weekplans' | 'constraints'
+
+	function debouncedSave(type: SaveType): void {
+		// 1. Cache local immédiat
+		if (type === 'recipes') saveToStorage(STORAGE_KEYS.recipes, recipes.value)
+		else if (type === 'inventory') saveToStorage(STORAGE_KEYS.inventory, inventory.value)
+		else if (type === 'weekplans') {
+			syncWeekPlanToMap()
+			saveToStorage(STORAGE_KEYS.weekPlans, allWeekPlans.value)
+		}
+		else if (type === 'constraints') saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+
+		// 2. API avec debounce
+		clearTimeout(saveTimers[type])
+		saveTimers[type] = setTimeout(async () => {
+			try {
+				if (type === 'recipes') await service.putData('recipes', recipes.value)
+				else if (type === 'inventory') await service.putData('inventory', inventory.value)
+				else if (type === 'weekplans') await service.putData('weekplans', allWeekPlans.value)
+				else if (type === 'constraints') await service.putData('constraints', constraints.value)
+			} catch (e) {
+				console.error('[mealplanner] Échec sauvegarde API:', e)
+			}
+		}, 1000)
+	}
+
+	// ── INIT — chargement depuis l'API ──────────
+
+	/** Délai minimum entre deux fetch (30 secondes) */
+	const REFETCH_INTERVAL_MS = 30_000
+
+	async function fetchFromAPI(): Promise<void> {
+		const [recipesRaw, inventoryRaw, weekplansRaw, constraintsRaw] = await Promise.all([
+			service.getData('recipes'),
+			service.getData('inventory'),
+			service.getData('weekplans'),
+			service.getData('constraints'),
+		])
+
+		if (recipesRaw) {
+			recipes.value = JSON.parse(recipesRaw) as Recipe[]
+			saveToStorage(STORAGE_KEYS.recipes, recipes.value)
+		}
+		if (inventoryRaw) {
+			inventory.value = JSON.parse(inventoryRaw) as InventoryItem[]
+			saveToStorage(STORAGE_KEYS.inventory, inventory.value)
+		}
+		if (weekplansRaw) {
+			allWeekPlans.value = JSON.parse(weekplansRaw) as Record<string, WeekPlan>
+			saveToStorage(STORAGE_KEYS.weekPlans, allWeekPlans.value)
+			// Recharger la semaine courante depuis les données fraîches
+			const ws = getCurrentWeekStart()
+			weekPlan.value = allWeekPlans.value[ws] ?? emptyWeekPlan(ws)
+		}
+		if (constraintsRaw) {
+			constraints.value = JSON.parse(constraintsRaw) as Constraints
+			saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+		}
+
+		lastFetchAt.value = Date.now()
+		isDataLoaded.value = true
+	}
+
+	/**
+	 * Charge les données depuis l'API.
+	 * - Au premier appel : toujours fetch
+	 * - Appels suivants : fetch uniquement si le dernier fetch date de plus de REFETCH_INTERVAL_MS
+	 * - force=true : ignore le délai et refetch toujours
+	 */
+	async function init(force = false): Promise<void> {
+		const shouldFetch = force || !isDataLoaded.value || (Date.now() - lastFetchAt.value > REFETCH_INTERVAL_MS)
+		if (!shouldFetch) return
+
+		try {
+			await fetchFromAPI()
+		} catch (e) {
+			console.error('[mealplanner] Échec chargement API, utilisation du cache local:', e)
+			isDataLoaded.value = true
+		}
+	}
+
+	// ── GETTERS ────────────────────────────────
+
 	const selectedRecipe = computed(() =>
 		recipes.value.find(r => r.id === selectedRecipeId.value) ?? null,
 	)
 
-	/** Items du frigo uniquement */
 	const fridgeItems = computed(() =>
 		inventory.value.filter(item => item.location === 'fridge'),
 	)
 
-	/** Items du placard uniquement */
 	const pantryItems = computed(() =>
 		inventory.value.filter(item => item.location === 'pantry'),
 	)
 
-	/** Items proches de péremption (< 3 jours) */
 	const expiringItems = computed(() => {
 		const threeDaysFromNow = new Date()
 		threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3)
@@ -295,7 +368,6 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		})
 	})
 
-	/** Total calories par jour pour la semaine courante */
 	const dailyCalories = computed(() => {
 		const totals: Record<string, number> = {}
 		for (const day of DAYS) {
@@ -308,7 +380,6 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		return totals
 	})
 
-	/** Statut de conformité par jour (calories + type de régime) */
 	const dayStatus = computed(() => {
 		const status: Record<string, 'ok' | 'warning' | 'error'> = {}
 		for (const day of DAYS) {
@@ -317,17 +388,9 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 			const maxCal = dayConstraint.maxCal ?? constraints.value.global.maxCalPerDay
 			const calories = dailyCalories.value[day]
 
-			// Vérification des calories
-			if (calories > maxCal) {
-				status[day] = 'error'
-				continue
-			}
-			if (calories > maxCal * 0.9) {
-				status[day] = 'warning'
-				continue
-			}
+			if (calories > maxCal) { status[day] = 'error'; continue }
+			if (calories > maxCal * 0.9) { status[day] = 'warning'; continue }
 
-			// Vérification du type de régime
 			const meals = [dayPlan.breakfast, dayPlan.lunch, dayPlan.dinner].filter(Boolean)
 			const violation = meals.some(meal => {
 				if (!meal) return false
@@ -340,7 +403,6 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		return status
 	})
 
-	/** Recettes faisables avec l'inventaire actuel */
 	const cookableRecipes = computed(() => {
 		const inventoryNames = inventory.value.map(i => i.name.toLowerCase())
 		return recipes.value.filter(recipe =>
@@ -353,9 +415,7 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		)
 	})
 
-	/** Liste de courses calculée depuis le planning */
 	const shoppingList = computed(() => {
-		// 1. Collecter tous les ingrédients nécessaires
 		const needed: Record<string, { ingredient: Ingredient; totalQty: number }> = {}
 
 		for (const day of DAYS) {
@@ -378,12 +438,10 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 			}
 		}
 
-		// 2. Soustraire ce qui est dans l'inventaire
 		return Object.values(needed).map(({ ingredient, totalQty }) => {
 			const inStock = inventory.value
 				.filter(item => item.name.toLowerCase() === ingredient.name.toLowerCase())
 				.reduce((sum, item) => sum + item.qty, 0)
-
 			return {
 				...ingredient,
 				totalQty,
@@ -394,10 +452,7 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		}).filter(item => item.toBuy > 0)
 	})
 
-	// ── ACTIONS ────────────────────────────────
-	// Fonctions qui modifient le state
-
-	// -- Navigation --
+	// ── ACTIONS — Navigation ────────────────────
 
 	function setActiveSection(section: typeof activeSection.value) {
 		activeSection.value = section
@@ -411,9 +466,9 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		activeCellSlot.value = null
 	}
 
-	// -- Recettes --
+	// ── ACTIONS — Recettes ──────────────────────
 
-	function addRecipe(recipe: Omit<Recipe, 'id' | 'createdAt' | 'usageCount' | 'lastUsed'>) {
+	function addRecipe(recipe: Omit<Recipe, 'id' | 'createdAt' | 'usageCount' | 'lastUsed'>): Recipe {
 		const newRecipe: Recipe = {
 			...recipe,
 			id: generateId(),
@@ -422,34 +477,33 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 			lastUsed: null,
 		}
 		recipes.value.push(newRecipe)
-		saveToStorage(STORAGE_KEYS.recipes, recipes.value)
+		debouncedSave('recipes')
 		return newRecipe
 	}
 
-	function updateRecipe(id: string, updates: Partial<Recipe>) {
+	function updateRecipe(id: string, updates: Partial<Recipe>): void {
 		const index = recipes.value.findIndex(r => r.id === id)
 		if (index !== -1) {
 			recipes.value[index] = { ...recipes.value[index], ...updates }
-			saveToStorage(STORAGE_KEYS.recipes, recipes.value)
+			debouncedSave('recipes')
 		}
 	}
 
-	function deleteRecipe(id: string) {
+	function deleteRecipe(id: string): void {
 		recipes.value = recipes.value.filter(r => r.id !== id)
-		saveToStorage(STORAGE_KEYS.recipes, recipes.value)
+		debouncedSave('recipes')
 	}
 
-	function selectRecipe(id: string | null) {
+	function selectRecipe(id: string | null): void {
 		selectedRecipeId.value = id
 	}
 
-	// -- Planning --
+	// ── ACTIONS — Planning ──────────────────────
 
-	function assignMeal(day: string, slot: MealSlot, recipe: Recipe) {
+	function assignMeal(day: string, slot: MealSlot, recipe: Recipe): void {
 		if (!weekPlan.value.days[day]) {
 			weekPlan.value.days[day] = emptyDayPlan()
 		}
-
 		weekPlan.value.days[day][slot] = {
 			recipeId: recipe.id,
 			name: recipe.name,
@@ -457,84 +511,78 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 			diet: recipe.diet,
 			locked: false,
 		}
-
-		// Incrémenter le compteur d'utilisation
 		updateRecipe(recipe.id, {
 			usageCount: recipe.usageCount + 1,
 			lastUsed: new Date().toISOString().split('T')[0],
 		})
-
-		saveToStorage(STORAGE_KEYS.weekPlan, weekPlan.value)
+		debouncedSave('weekplans')
 	}
 
-	function removeMeal(day: string, slot: MealSlot) {
+	function removeMeal(day: string, slot: MealSlot): void {
 		if (weekPlan.value.days[day]) {
 			weekPlan.value.days[day][slot] = null
-			saveToStorage(STORAGE_KEYS.weekPlan, weekPlan.value)
+			debouncedSave('weekplans')
 		}
 	}
 
-	function toggleMealLock(day: string, slot: MealSlot) {
+	function toggleMealLock(day: string, slot: MealSlot): void {
 		const meal = weekPlan.value.days[day]?.[slot]
 		if (meal) {
 			meal.locked = !meal.locked
-			saveToStorage(STORAGE_KEYS.weekPlan, weekPlan.value)
+			debouncedSave('weekplans')
 		}
 	}
 
-	function clearWeek() {
+	function clearWeek(): void {
 		for (const day of DAYS) {
 			weekPlan.value.days[day] = emptyDayPlan()
 		}
-		saveToStorage(STORAGE_KEYS.weekPlan, weekPlan.value)
+		debouncedSave('weekplans')
 	}
 
-	function navigateWeek(direction: 'prev' | 'next') {
+	function navigateWeek(direction: 'prev' | 'next'): void {
+		// Sauvegarder la semaine courante dans la map avant de naviguer
+		syncWeekPlanToMap()
+
 		const current = new Date(weekPlan.value.weekStart)
 		current.setDate(current.getDate() + (direction === 'next' ? 7 : -7))
-		weekPlan.value = {
-			weekStart: current.toISOString().split('T')[0],
-			days: Object.fromEntries(DAYS.map(d => [d, emptyDayPlan()])),
-		}
-		saveToStorage(STORAGE_KEYS.weekPlan, weekPlan.value)
+		const newWeekStart = current.toISOString().split('T')[0]
+
+		// Charger la semaine cible depuis la map, ou créer une semaine vide
+		weekPlan.value = allWeekPlans.value[newWeekStart]
+			? { ...allWeekPlans.value[newWeekStart] }
+			: emptyWeekPlan(newWeekStart)
 	}
 
-	// -- Inventaire --
+	// ── ACTIONS — Inventaire ────────────────────
 
-	function addInventoryItem(item: Omit<InventoryItem, 'id' | 'addedAt'>) {
+	function addInventoryItem(item: Omit<InventoryItem, 'id' | 'addedAt'>): InventoryItem {
 		const newItem: InventoryItem = {
 			...item,
 			id: generateId(),
 			addedAt: new Date().toISOString(),
 		}
 		inventory.value.push(newItem)
-		saveToStorage(STORAGE_KEYS.inventory, inventory.value)
+		debouncedSave('inventory')
 		return newItem
 	}
 
-	function updateInventoryItem(id: string, updates: Partial<InventoryItem>) {
+	function updateInventoryItem(id: string, updates: Partial<InventoryItem>): void {
 		const index = inventory.value.findIndex(i => i.id === id)
 		if (index !== -1) {
 			inventory.value[index] = { ...inventory.value[index], ...updates }
-			saveToStorage(STORAGE_KEYS.inventory, inventory.value)
+			debouncedSave('inventory')
 		}
 	}
 
-	function removeInventoryItem(id: string) {
+	function removeInventoryItem(id: string): void {
 		inventory.value = inventory.value.filter(i => i.id !== id)
-		saveToStorage(STORAGE_KEYS.inventory, inventory.value)
+		debouncedSave('inventory')
 	}
 
-	/**
-	 * Parse une saisie rapide type "500g poulet" ou "3 courgettes"
-	 * Retourne un objet Ingredient partiel
-	 */
 	function parseQuickInput(input: string): Partial<Ingredient> {
 		const normalized = input.trim().toLowerCase()
-
-		// Regex : quantité optionnelle + unité optionnelle + nom
 		const match = normalized.match(/^(\d+(?:[.,]\d+)?)\s*(g|kg|ml|l|cs|cc|pièces?|pcs?)?\s+(.+)$/)
-
 		if (match) {
 			const qty = parseFloat(match[1].replace(',', '.'))
 			const rawUnit = match[2]?.replace('pièces', 'pièce').replace('pcs', 'pièce') ?? 'pièce'
@@ -546,8 +594,6 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 				category: guessCategory(name),
 			}
 		}
-
-		// Pas de quantité trouvée — juste le nom
 		return {
 			name: normalized.charAt(0).toUpperCase() + normalized.slice(1),
 			qty: 1,
@@ -556,7 +602,6 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		}
 	}
 
-	/** Devine la catégorie d'un ingrédient par son nom */
 	function guessCategory(name: string): IngredientCategory {
 		const legumes = ['courgette', 'carotte', 'tomate', 'oignon', 'ail', 'poireau', 'épinard', 'brocoli', 'chou', 'poivron', 'aubergine', 'haricot', 'petits pois', 'champignon', 'salade', 'laitue']
 		const fruits = ['pomme', 'poire', 'banane', 'orange', 'citron', 'fraise', 'framboise', 'raisin', 'mangue', 'ananas']
@@ -577,19 +622,19 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		return 'autre'
 	}
 
-	// -- Contraintes --
+	// ── ACTIONS — Contraintes ───────────────────
 
-	function updateGlobalConstraints(updates: Partial<Constraints['global']>) {
+	function updateGlobalConstraints(updates: Partial<Constraints['global']>): void {
 		constraints.value.global = { ...constraints.value.global, ...updates }
-		saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+		debouncedSave('constraints')
 	}
 
-	function updateDayConstraint(day: string, updates: Partial<DayConstraint>) {
+	function updateDayConstraint(day: string, updates: Partial<DayConstraint>): void {
 		constraints.value.days[day] = { ...constraints.value.days[day], ...updates }
-		saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+		debouncedSave('constraints')
 	}
 
-	function saveConstraintProfile(name: string) {
+	function saveConstraintProfile(name: string): void {
 		const profile: ConstraintProfile = {
 			id: generateId(),
 			name,
@@ -597,46 +642,45 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 			days: JSON.parse(JSON.stringify(constraints.value.days)),
 		}
 		constraints.value.profiles.push(profile)
-		saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+		debouncedSave('constraints')
 	}
 
-	function loadConstraintProfile(profileId: string) {
+	function loadConstraintProfile(profileId: string): void {
 		const profile = constraints.value.profiles.find(p => p.id === profileId)
 		if (profile) {
 			constraints.value.global = { ...profile.global }
 			constraints.value.days = JSON.parse(JSON.stringify(profile.days))
-			saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+			debouncedSave('constraints')
 		}
 	}
 
-	function deleteConstraintProfile(profileId: string) {
+	function deleteConstraintProfile(profileId: string): void {
 		constraints.value.profiles = constraints.value.profiles.filter(p => p.id !== profileId)
-		saveToStorage(STORAGE_KEYS.constraints, constraints.value)
+		debouncedSave('constraints')
 	}
 
-	// -- Loading state (pour les appels Claude) --
+	// ── ACTIONS — Loading state ─────────────────
 
-	function setLoading(loading: boolean, message = '') {
+	function setLoading(loading: boolean, message = ''): void {
 		isLoading.value = loading
 		loadingMessage.value = message
 	}
 
 	// ── RETURN ─────────────────────────────────
-	// Tout ce qui est retourné ici est accessible
-	// depuis n'importe quel composant via :
-	// const store = useMealPlannerStore()
 
 	return {
 		// State
 		recipes,
 		inventory,
 		weekPlan,
+		allWeekPlans,
 		constraints,
 		activeSection,
 		selectedRecipeId,
 		activeCellSlot,
 		isLoading,
 		loadingMessage,
+		isDataLoaded,
 
 		// Getters
 		selectedRecipe,
@@ -647,6 +691,9 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		dayStatus,
 		cookableRecipes,
 		shoppingList,
+
+		// Init
+		init,
 
 		// Actions — Navigation
 		setActiveSection,
@@ -671,6 +718,7 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		updateInventoryItem,
 		removeInventoryItem,
 		parseQuickInput,
+		guessCategory,
 
 		// Actions — Contraintes
 		updateGlobalConstraints,
@@ -682,7 +730,7 @@ export const useMealPlannerStore = defineStore('mealPlanner', () => {
 		// Actions — Loading
 		setLoading,
 
-		// Constantes exportées pour les composants
+		// Constantes (pour les composants qui les utilisent via le store)
 		DAYS,
 		DAYS_FR,
 		SLOTS_FR,

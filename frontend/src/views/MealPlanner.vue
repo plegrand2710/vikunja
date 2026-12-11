@@ -158,6 +158,7 @@
  * @click → écoute d'événements
  */
 
+import { onMounted, onUnmounted } from 'vue'
 import ShoppingList from '@/components/mealplanner/shopping/ShoppingList.vue'
 import RecipeLibrary from '@/components/mealplanner/recipes/RecipeLibrary.vue'
 import InventoryTabs from '@/components/mealplanner/inventory/InventoryTabs.vue'
@@ -168,6 +169,27 @@ import WeekGrid from '@/components/mealplanner/planning/WeekGrid.vue'
 import { useMealPlannerStore } from '@/stores/mealplanner'
 
 const store = useMealPlannerStore()
+
+// Polling toutes les 60 secondes pour récupérer les changements des autres utilisateurs
+let pollInterval: ReturnType<typeof setInterval> | null = null
+
+function onVisibilityChange() {
+	if (!document.hidden) {
+		// L'onglet est redevenu visible — rafraîchir si les données datent de plus de 30s
+		store.init()
+	}
+}
+
+onMounted(() => {
+	store.init()
+	pollInterval = setInterval(() => store.init(), 60_000)
+	document.addEventListener('visibilitychange', onVisibilityChange)
+})
+
+onUnmounted(() => {
+	if (pollInterval !== null) clearInterval(pollInterval)
+	document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 
 // Sections de navigation
 const sections = [

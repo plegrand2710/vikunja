@@ -182,7 +182,6 @@ function inferSource(calendarName: string): EventSource {
 	const name = calendarName.toLowerCase()
 	if (name.includes('google') || name.includes('gmail')) return 'google'
 	if (name.includes('apple') || name.includes('icloud')) return 'apple'
-	if (name.includes('partner') || name.includes('conjoint')) return 'partner'
 	return 'local'
 }
 

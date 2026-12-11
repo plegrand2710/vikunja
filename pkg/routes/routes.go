@@ -645,6 +645,10 @@ func registerAPIRoutes(a *echo.Group) {
 	a.PUT("/subscriptions/:entity/:entityID", subscriptionHandler.CreateWeb)
 	a.DELETE("/subscriptions/:entity/:entityID", subscriptionHandler.DeleteWeb)
 
+	// FridgeFlow meal planner (shared household data)
+	a.GET("/fridgeflow/:type", apiv1.GetFridgeflowData)
+	a.PUT("/fridgeflow/:type", apiv1.PutFridgeflowData)
+
 	// Calendar Subscriptions (shared external calendars)
 	calendarSubscriptionHandler := &handler.WebHandler{
 		EmptyStruct: func() handler.CObject {
